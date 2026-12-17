@@ -221,11 +221,11 @@ fn clone_remote_callbacks() -> RemoteCallbacks<'static> {
     cb.transfer_progress(move |p| {
         if tty && !finished {
             if let Some(line) = fetch_progress_line(
-                p.received_objects() as usize,
-                p.total_objects() as usize,
+                p.received_objects(),
+                p.total_objects(),
                 p.received_bytes(),
-                p.indexed_deltas() as usize,
-                p.total_deltas() as usize,
+                p.indexed_deltas(),
+                p.total_deltas(),
             ) {
                 eprint!("{line}");
                 if line == ", done." {

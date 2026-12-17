@@ -21,10 +21,8 @@ pub fn run(branch: &str, force: bool) -> Result<()> {
         }
     }
 
-    // 2. Find the linked worktree (name may differ from branch if branch has /)
-    let wt_name = repo::worktree_name(branch);
-    let wt = repo
-        .find_worktree(&wt_name)
+    // 2. Find the linked worktree matching this branch (avoids feat/test vs feat-test collisions)
+    let wt = repo::find_worktree_for_branch(&repo, branch)?
         .with_context(|| format!("no worktree for branch '{}'", branch))?;
 
     // 3. Refuse unclean worktrees unless forced, like `git worktree remove`
@@ -37,52 +35,41 @@ pub fn run(branch: &str, force: bool) -> Result<()> {
                 branch
             );
         }
-    }
 
-    // 4. Determine default branch for merge check
-    let default_branch = repo::cached_default_branch(&repo)
-        .or_else(|_| repo::default_branch_local(&repo))
-        .context("cannot determine default branch for merge check")?;
+        // 4. Determine default branch for merge check (try local branch first, then remote ref)
+        let (default_branch, default_oid) = resolve_default_branch_oid(&repo)?;
 
-    // 5. Check merge status
-    let branch_ref = repo
-        .find_branch(branch, BranchType::Local)
-        .with_context(|| format!("branch '{}' not found", branch))?;
-    let branch_commit = branch_ref
-        .get()
-        .peel_to_commit()
-        .context("failed to resolve branch to commit")?;
-    let branch_oid = branch_commit.id();
+        // 5. Check merge status
+        let branch_ref = repo
+            .find_branch(branch, BranchType::Local)
+            .with_context(|| format!("branch '{}' not found", branch))?;
+        let branch_commit = branch_ref
+            .get()
+            .peel_to_commit()
+            .context("failed to resolve branch to commit")?;
+        let branch_oid = branch_commit.id();
 
-    let default_ref = repo
-        .find_branch(&default_branch, BranchType::Local)
-        .with_context(|| format!("default branch '{}' not found locally", default_branch))?;
-    let default_commit = default_ref
-        .get()
-        .peel_to_commit()
-        .context("failed to resolve default branch to commit")?;
-    let default_oid = default_commit.id();
+        let is_merged = branch_oid == default_oid
+            || repo
+                .graph_descendant_of(default_oid, branch_oid)
+                .unwrap_or(false);
 
-    let is_merged = branch_oid == default_oid
-        || repo
-            .graph_descendant_of(default_oid, branch_oid)
-            .unwrap_or(false);
+        if !is_merged {
+            let (ahead, _behind) = repo
+                .graph_ahead_behind(branch_oid, default_oid)
+                .unwrap_or((0, 0));
 
-    if !is_merged && !force {
-        let (ahead, _behind) = repo
-            .graph_ahead_behind(branch_oid, default_oid)
-            .unwrap_or((0, 0));
-
-        eprintln!(
-            "error: branch '{}' is not fully merged into '{}' ({} unmerged commit(s))",
-            branch, default_branch, ahead
-        );
-        eprintln!("If you are sure, use: git wt rm -f {}", branch);
-        bail!(
-            "branch '{}' is not fully merged into '{}'",
-            branch,
-            default_branch
-        );
+            eprintln!(
+                "error: branch '{}' is not fully merged into '{}' ({} unmerged commit(s))",
+                branch, default_branch, ahead
+            );
+            eprintln!("If you are sure, use: git wt rm -f {}", branch);
+            bail!(
+                "branch '{}' is not fully merged into '{}'",
+                branch,
+                default_branch
+            );
+        }
     }
 
     // 6. Prune worktree (removes metadata + working tree directory)
@@ -102,4 +89,36 @@ pub fn run(branch: &str, force: bool) -> Result<()> {
 
     eprintln!("Removed worktree and branch '{}'", branch);
     Ok(())
+}
+
+fn resolve_default_branch_oid(repo: &git2::Repository) -> Result<(String, git2::Oid)> {
+    if let Ok((default_branch, remote_ref)) = repo::cached_default_branch_ref(repo) {
+        if let Ok(local_ref) = repo.find_branch(&default_branch, BranchType::Local) {
+            let oid = local_ref
+                .get()
+                .peel_to_commit()
+                .context("failed to resolve default branch to commit")?
+                .id();
+            return Ok((default_branch, oid));
+        }
+        if let Ok(r_ref) = repo.find_reference(&remote_ref) {
+            let oid = r_ref
+                .peel_to_commit()
+                .context("failed to resolve remote default branch to commit")?
+                .id();
+            return Ok((default_branch, oid));
+        }
+    }
+
+    let default_branch = repo::default_branch_local(repo)
+        .context("cannot determine default branch for merge check")?;
+    let default_ref = repo
+        .find_branch(&default_branch, BranchType::Local)
+        .with_context(|| format!("default branch '{}' not found locally", default_branch))?;
+    let oid = default_ref
+        .get()
+        .peel_to_commit()
+        .context("failed to resolve default branch to commit")?
+        .id();
+    Ok((default_branch, oid))
 }

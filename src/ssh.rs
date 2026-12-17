@@ -1,7 +1,9 @@
-use git2::{Cred, RemoteCallbacks};
+use git2::{Cred, CredentialType, RemoteCallbacks};
 use ssh_key::PrivateKey;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+
+const DEFAULT_KEYS: &[&str] = &["id_ed25519", "id_ecdsa", "id_rsa"];
 
 /// Per-fetch passphrase state, captured by the credentials closure.
 ///
@@ -13,12 +15,20 @@ use std::path::{Path, PathBuf};
 /// re-entering the callback.
 #[derive(Default)]
 struct KeyState {
-    /// We already handed libgit2 a default-key credential.
-    probed: bool,
+    /// Index into `DEFAULT_KEYS` for the next key file to probe.
+    next_key_idx: usize,
     /// Path of the key in play, for naming it in prompts and errors.
     last_key: Option<PathBuf>,
-    /// Passphrase prompt attempts so far (max 3 — OpenSSH parity).
+    /// Passphrase prompt attempts so far for the current key (max 3 — OpenSSH parity).
     tries: u32,
+}
+
+#[derive(Default)]
+struct AuthState {
+    tried_username: bool,
+    tried_agent: bool,
+    tried_helper: bool,
+    key_state: KeyState,
 }
 
 /// Detect whether a private key file is passphrase-encrypted, by reading
@@ -32,7 +42,7 @@ fn key_is_encrypted(path: &Path) -> bool {
     };
     let head = String::from_utf8_lossy(&data[..data.len().min(256)]);
     if head.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
-        return PrivateKey::from_openssh(&data).map_or(false, |k| k.is_encrypted());
+        return PrivateKey::from_openssh(&data).is_ok_and(|k| k.is_encrypted());
     }
     head.contains("DEK-Info")
         || head.contains("Proc-Type: 4,ENCRYPTED")
@@ -40,22 +50,13 @@ fn key_is_encrypted(path: &Path) -> bool {
 }
 
 /// Check a passphrase against an encrypted key.  OpenSSH-format keys are
-/// validated in-process via `ssh-key` decryption; legacy PEM keys fall
-/// back to `ssh-keygen -y` (re-derives the public key, fails on a wrong
-/// passphrase).  Returns `None` when validation can't run — then the
-/// passphrase is passed through unvalidated and libssh2 will reject it
-/// during auth instead.
+/// validated in-process via `ssh-key` decryption.  Non-OpenSSH keys (legacy
+/// PEM / PKCS#8) return `None` rather than shelling out with the passphrase in
+/// process arguments — libssh2 validates those during auth instead.
 fn validate_passphrase(key: &Path, passphrase: &str) -> Option<bool> {
     let data = std::fs::read(key).ok()?;
     if !data.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
-        return std::process::Command::new("ssh-keygen")
-            .args(["-y", "-P", passphrase, "-f"])
-            .arg(key)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()
-            .map(|s| s.success());
+        return None;
     }
     let pk = PrivateKey::from_openssh(&data).ok()?;
     if !pk.is_encrypted() {
@@ -94,60 +95,62 @@ fn validated_passphrase(
 
 /// Decide what the credentials callback returns after the agent path failed.
 ///
-/// The first call probes the default keys in OpenSSH priority order.  An
-/// encrypted key triggers an immediate passphrase prompt (validated, up to
-/// 3 attempts) before the credential is handed over, because a wrong
-/// passphrase fails at key-file parse time and aborts the fetch without
-/// any chance to retry inside the callback.
+/// Probes default keys in OpenSSH priority order (`id_ed25519`, `id_ecdsa`,
+/// `id_rsa`), advancing to the next existing key on re-entry if the server
+/// rejects an earlier key.  An encrypted key triggers an immediate passphrase
+/// prompt (validated, up to 3 attempts) before the credential is handed over,
+/// because a wrong passphrase fails at key-file parse time and aborts the
+/// fetch without any chance to retry inside the callback.
 ///
-/// Any later call is a re-entry after the *server* rejected our credential.
-/// Nothing left to try — the key parsed fine (or was unencrypted), so a
-/// passphrase cannot help; return a descriptive error, which also
-/// terminates libgit2's otherwise unbounded auth-retry loop.
+/// Once all default keys have been tried, returns a descriptive error, which
+/// also terminates libgit2's otherwise unbounded auth-retry loop.
 fn default_key_cred(
     user: &str,
     home: &str,
     state: &mut KeyState,
     prompt: &mut dyn FnMut(&Path) -> Result<String, git2::Error>,
 ) -> Result<Cred, git2::Error> {
-    if !state.probed {
-        for key_name in &["id_ed25519", "id_ecdsa", "id_rsa"] {
-            let key_path = PathBuf::from(home).join(".ssh").join(key_name);
-            if !key_path.exists() {
-                continue;
-            }
-            state.probed = true;
-            state.last_key = Some(key_path.clone());
+    while state.next_key_idx < DEFAULT_KEYS.len() {
+        let key_name = DEFAULT_KEYS[state.next_key_idx];
+        state.next_key_idx += 1;
 
-            let passphrase = if key_is_encrypted(&key_path) {
-                Some(validated_passphrase(&key_path, &mut state.tries, prompt)?)
-            } else {
-                None
-            };
-            if let Ok(cred) = Cred::ssh_key(user, None, &key_path, passphrase.as_deref()) {
-                return Ok(cred);
-            }
-            return Err(git2::Error::new(
-                git2::ErrorCode::Auth,
-                git2::ErrorClass::Ssh,
-                format!("cannot load SSH key '{}'", key_path.display()),
-            ));
+        let key_path = PathBuf::from(home).join(".ssh").join(key_name);
+        if !key_path.exists() {
+            continue;
+        }
+        state.last_key = Some(key_path.clone());
+        state.tries = 0;
+
+        let passphrase = if key_is_encrypted(&key_path) {
+            Some(validated_passphrase(&key_path, &mut state.tries, prompt)?)
+        } else {
+            None
+        };
+        if let Ok(cred) = Cred::ssh_key(user, None, &key_path, passphrase.as_deref()) {
+            return Ok(cred);
         }
         return Err(git2::Error::new(
             git2::ErrorCode::Auth,
             git2::ErrorClass::Ssh,
-            "no SSH key found in ~/.ssh (and ssh-agent authentication failed)",
+            format!("cannot load SSH key '{}'", key_path.display()),
         ));
     }
 
-    let name = state
-        .last_key
-        .as_deref()
-        .map_or_else(|| "?".to_string(), |p| p.display().to_string());
+    if let Some(last) = state.last_key.as_deref() {
+        return Err(git2::Error::new(
+            git2::ErrorCode::Auth,
+            git2::ErrorClass::Ssh,
+            format!(
+                "server rejected key '{}' — check that the key is authorized on the server",
+                last.display()
+            ),
+        ));
+    }
+
     Err(git2::Error::new(
         git2::ErrorCode::Auth,
         git2::ErrorClass::Ssh,
-        format!("server rejected key '{name}' — check that the key is authorized on the server"),
+        "no SSH key found in ~/.ssh (and ssh-agent authentication failed)",
     ))
 }
 
@@ -173,46 +176,89 @@ fn ssh_passphrase_prompt(path: &Path) -> Result<String, git2::Error> {
     Ok(pass)
 }
 
-/// Create remote callbacks with SSH authentication.
-///
-/// First tries the SSH agent.  If that fails (e.g. no agent running), falls
-/// back to probing default key files: `~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`,
-/// `~/.ssh/id_rsa`.  An encrypted key prompts interactively for its
-/// passphrase (validated, up to 3 attempts, OpenSSH parity).
-pub fn remote_callbacks() -> RemoteCallbacks<'static> {
-    let mut cb = RemoteCallbacks::new();
-    let mut tried_agent = false;
-    let mut key_state = KeyState::default();
-    let mut prompt = ssh_passphrase_prompt;
-    cb.credentials(move |_url, username, allowed| {
-        let user = username.unwrap_or("git");
+fn decide_credential(
+    url: &str,
+    username: Option<&str>,
+    allowed: CredentialType,
+    home: Option<&str>,
+    state: &mut AuthState,
+    prompt: &mut dyn FnMut(&Path) -> Result<String, git2::Error>,
+) -> Result<Cred, git2::Error> {
+    let user = username.unwrap_or("git");
 
-        // Only try the agent once — if it fails, move on.
-        if !tried_agent {
-            tried_agent = true;
+    if allowed.contains(CredentialType::USERNAME) {
+        if !state.tried_username {
+            state.tried_username = true;
+            return Cred::username(user);
+        }
+        return Err(git2::Error::new(
+            git2::ErrorCode::Auth,
+            git2::ErrorClass::Ssh,
+            "SSH username rejected by server",
+        ));
+    }
+
+    if allowed.contains(CredentialType::SSH_KEY) {
+        if !state.tried_agent {
+            state.tried_agent = true;
             return Cred::ssh_key_from_agent(user);
         }
+        let home = home.ok_or_else(|| {
+            git2::Error::new(
+                git2::ErrorCode::Auth,
+                git2::ErrorClass::Ssh,
+                "HOME environment variable not set — cannot locate SSH keys",
+            )
+        })?;
+        return default_key_cred(user, home, &mut state.key_state, prompt);
+    }
 
-        // Agent failed (or no agent running).  Probe default key files,
-        // matching the order that OpenSSH uses.  Any re-entry after the
-        // probe means the probed key was rejected, so this may prompt for
-        // a passphrase (see `default_key_cred`).
-        if allowed.contains(git2::CredentialType::SSH_KEY) {
-            let home = match std::env::var("HOME") {
-                Ok(h) => h,
-                Err(_) => {
-                    return Err(git2::Error::new(
-                        git2::ErrorCode::Auth,
-                        git2::ErrorClass::Ssh,
-                        "HOME environment variable not set — cannot locate SSH keys",
-                    ));
+    if allowed.contains(CredentialType::USER_PASS_PLAINTEXT)
+        || allowed.contains(CredentialType::DEFAULT)
+    {
+        if !state.tried_helper {
+            state.tried_helper = true;
+            if let Ok(cfg) = git2::Config::open_default() {
+                if let Ok(cred) = Cred::credential_helper(&cfg, url, username) {
+                    return Ok(cred);
                 }
-            };
-            return default_key_cred(user, &home, &mut key_state, &mut prompt);
+            }
         }
+        return Err(git2::Error::new(
+            git2::ErrorCode::Auth,
+            git2::ErrorClass::Http,
+            "HTTPS authentication failed — configure a git credential helper",
+        ));
+    }
 
-        // Nothing worked — let libgit2 produce a descriptive error.
-        Cred::ssh_key_from_agent(user)
+    Err(git2::Error::new(
+        git2::ErrorCode::Auth,
+        git2::ErrorClass::Net,
+        "authentication failed — no supported credential types available",
+    ))
+}
+
+/// Create remote callbacks with SSH and HTTPS credential handling.
+///
+/// For SSH, first tries the SSH agent, then falls back to probing default key
+/// files (`~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`, `~/.ssh/id_rsa`).  An
+/// encrypted key prompts interactively for its passphrase (validated, up to
+/// 3 attempts, OpenSSH parity).  For HTTPS, delegates once to the configured
+/// git credential helper.
+pub fn remote_callbacks() -> RemoteCallbacks<'static> {
+    let mut cb = RemoteCallbacks::new();
+    let mut state = AuthState::default();
+    let mut prompt = ssh_passphrase_prompt;
+    cb.credentials(move |url, username, allowed| {
+        let home = std::env::var("HOME").ok();
+        decide_credential(
+            url,
+            username,
+            allowed,
+            home.as_deref(),
+            &mut state,
+            &mut prompt,
+        )
     });
     cb
 }
@@ -286,13 +332,7 @@ mod tests {
             Ok("testpass".to_string())
         };
 
-        default_key_cred(
-            "git",
-            dir.path().to_str().unwrap(),
-            &mut state,
-            &mut prompt,
-        )
-        .unwrap();
+        default_key_cred("git", dir.path().to_str().unwrap(), &mut state, &mut prompt).unwrap();
         assert_eq!(*prompts.borrow(), vec![key.clone()]);
         assert_eq!(state.tries, 1);
         assert_eq!(state.last_key.as_deref(), Some(key.as_path()));
@@ -310,13 +350,7 @@ mod tests {
             Ok("x".to_string())
         };
 
-        default_key_cred(
-            "git",
-            dir.path().to_str().unwrap(),
-            &mut state,
-            &mut prompt,
-        )
-        .unwrap();
+        default_key_cred("git", dir.path().to_str().unwrap(), &mut state, &mut prompt).unwrap();
         assert_eq!(prompts, 0);
         assert_eq!(state.tries, 0);
     }
@@ -384,13 +418,7 @@ mod tests {
             Ok("testpass".to_string())
         };
 
-        default_key_cred(
-            "git",
-            dir.path().to_str().unwrap(),
-            &mut state,
-            &mut prompt,
-        )
-        .unwrap();
+        default_key_cred("git", dir.path().to_str().unwrap(), &mut state, &mut prompt).unwrap();
         let err = expect_err(default_key_cred(
             "git",
             dir.path().to_str().unwrap(),

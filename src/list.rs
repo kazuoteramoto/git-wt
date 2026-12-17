@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use git2::Repository;
 use std::io::IsTerminal;
+use std::path::PathBuf;
 
 use clap::ColorChoice;
 use owo_colors::OwoColorize;
@@ -12,13 +13,14 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
     let base = repo::base_dir(&repo);
     let use_color = color_enabled(&repo, color_flag);
 
-    // Detect which branch we're standing in
-    let current_branch = detect_current_branch();
+    // Detect which worktree we're standing inside by canonical workdir path
+    let current_workdir = detect_current_workdir();
 
-    // Collect (name, path, opened_repo) for all checkouts
+    // Collect (name, path, workdir, opened_repo) for all checkouts
     struct Entry {
         name: String,
         path: String,
+        workdir: Option<PathBuf>,
         repo: Repository,
     }
     let mut entries: Vec<Entry> = Vec::new();
@@ -26,12 +28,14 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
     // Primary checkout
     if !repo.is_bare() {
         if let Some(workdir) = repo.workdir() {
+            let canon_workdir = std::fs::canonicalize(workdir).ok();
             if let Ok(wt_repo) = Repository::open(workdir) {
                 let name = checkout_name(&wt_repo, "(unknown)");
                 let path = rel_path(base, workdir, &name);
                 entries.push(Entry {
                     name,
                     path,
+                    workdir: canon_workdir,
                     repo: wt_repo,
                 });
             }
@@ -48,19 +52,21 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
                 // Use branch name from HEAD (may differ from worktree name, e.g. feat/test → feat-test)
                 let name = checkout_name(&wt_repo, wt_name);
                 let path = rel_path(base, wt.path(), wt_name);
+                let canon_workdir = std::fs::canonicalize(wt.path()).ok();
                 entries.push(Entry {
                     name,
                     path,
+                    workdir: canon_workdir,
                     repo: wt_repo,
                 });
             }
         }
     }
 
-    // Sort: current branch first, then alphabetical (matching git branch)
+    // Sort: current worktree first, then alphabetical (matching git branch)
     entries.sort_by(|a, b| {
-        let a_cur = current_branch.as_deref() == Some(&a.name);
-        let b_cur = current_branch.as_deref() == Some(&b.name);
+        let a_cur = current_workdir.is_some() && current_workdir == a.workdir;
+        let b_cur = current_workdir.is_some() && current_workdir == b.workdir;
         b_cur
             .cmp(&a_cur)
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -70,7 +76,7 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
     let max_name_width = entries.iter().map(|e| e.name.len()).max().unwrap_or(0);
 
     for entry in &entries {
-        let is_current = current_branch.as_deref() == Some(&entry.name);
+        let is_current = current_workdir.is_some() && current_workdir == entry.workdir;
         let marker = color(if is_current { "*" } else { " " }, Color::Green, use_color);
         let branch = color(
             &format!("{:<width$}", entry.name, width = max_name_width),
@@ -82,8 +88,8 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
             use_color,
         );
 
-        let (sha, message) = head_info(&entry.repo);
-        let short_sha = color(&short_sha_str(&entry.repo, &sha), Color::Yellow, use_color);
+        let (oid, message) = head_info(&entry.repo);
+        let short_sha = color(&short_sha_str(&entry.repo, oid), Color::Yellow, use_color);
 
         // Format: "marker branch sha message" (space-separated, aligned)
         let mut line = format!("{} {} {} {}", marker, branch, short_sha, message);
@@ -130,13 +136,25 @@ fn color_enabled(repo: &Repository, flag: ColorChoice) -> bool {
         ColorChoice::Always => true,
         ColorChoice::Never => false,
         ColorChoice::Auto => {
-            let config_val = repo
-                .config()
-                .ok()
-                .and_then(|c| c.get_bool("color.wt").ok())
-                .or_else(|| repo.config().ok().and_then(|c| c.get_bool("color.ui").ok()));
-            let auto = config_val.unwrap_or(true);
-            auto && std::io::stdout().is_terminal()
+            let cfg = repo.config().ok();
+            let raw = cfg.as_ref().and_then(|c| {
+                c.get_string("color.wt")
+                    .ok()
+                    .or_else(|| c.get_string("color.ui").ok())
+            });
+            match raw
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("always") => true,
+                Some("never" | "false" | "no" | "off" | "0") => false,
+                Some("auto" | "true" | "yes" | "on" | "1") | None => {
+                    std::io::stdout().is_terminal()
+                }
+                Some(_) => std::io::stdout().is_terminal(),
+            }
         }
     }
 }
@@ -157,40 +175,32 @@ fn rel_path(base: &std::path::Path, full: &std::path::Path, fallback: &str) -> S
         .unwrap_or_else(|| format!("{}/", fallback))
 }
 
-/// Detect which branch (if any) the user is currently standing inside.
-fn detect_current_branch() -> Option<String> {
+/// Detect the canonical working tree directory the user is currently standing inside.
+fn detect_current_workdir() -> Option<PathBuf> {
     let repo = Repository::discover(".").ok()?;
-    let head = repo.head().ok()?;
-    let branch = head.shorthand().ok().map(|s| s.to_string());
-    branch
+    let workdir = repo.workdir()?;
+    std::fs::canonicalize(workdir).ok()
 }
 
-/// Get (full_sha, message) from a repo's HEAD.
-fn head_info(repo: &Repository) -> (String, String) {
+/// Get (head_oid, message) from a repo's HEAD.
+fn head_info(repo: &Repository) -> (Option<git2::Oid>, String) {
     let head = match repo.head() {
         Ok(h) => h,
-        Err(_) => return ("-".to_string(), "(no commits)".to_string()),
+        Err(_) => return (None, "(no commits)".to_string()),
     };
-    let sha = head
-        .target()
-        .map(|o| o.to_string())
-        .unwrap_or_else(|| "-".to_string());
+    let oid = head.target();
     let message = head
         .peel_to_commit()
         .ok()
         .and_then(|c| c.summary().ok().flatten().map(|s| s.to_string()))
         .unwrap_or_else(|| "(no commits)".to_string());
-    (sha, message)
+    (oid, message)
 }
 
 /// Get an abbreviated SHA using git2's auto-sizing short_id.
-fn short_sha_str(repo: &Repository, full_sha: &str) -> String {
-    if full_sha == "-" {
+fn short_sha_str(repo: &Repository, oid: Option<git2::Oid>) -> String {
+    let Some(oid) = oid else {
         return "-".to_string();
-    }
-    let oid = match git2::Oid::from_str(full_sha) {
-        Ok(o) => o,
-        Err(_) => return full_sha[..7].to_string(),
     };
     repo.find_object(oid, None)
         .ok()
@@ -199,7 +209,10 @@ fn short_sha_str(repo: &Repository, full_sha: &str) -> String {
                 .ok()
                 .and_then(|b| b.as_str().ok().map(|s| s.to_string()))
         })
-        .unwrap_or_else(|| full_sha[..7].to_string())
+        .unwrap_or_else(|| {
+            let full = oid.to_string();
+            full.get(..7).unwrap_or(&full).to_string()
+        })
 }
 
 /// Check if a worktree has uncommitted changes. Returns (is_dirty, status_label).

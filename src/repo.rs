@@ -14,8 +14,11 @@ pub fn open_repo_from_cwd() -> Result<Repository> {
             let commondir = std::fs::read_to_string(&commondir_path)
                 .context("failed to read commondir file")?;
             let commondir = commondir.trim();
-            return Repository::open(commondir)
-                .with_context(|| format!("failed to open common git dir at '{}'", commondir));
+            let resolved = worktree_gitdir.join(commondir);
+            let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            return Repository::open(&resolved).with_context(|| {
+                format!("failed to open common git dir at '{}'", resolved.display())
+            });
         }
     }
 
@@ -27,21 +30,22 @@ pub fn base_dir(repo: &Repository) -> &Path {
     repo.path().parent().expect("git dir has no parent")
 }
 
-/// Determine the default branch from the locally-cached remote HEAD symref.
+/// Determine the default branch and its remote-tracking ref from the
+/// locally-cached remote HEAD symref.
 /// No network access — the symref is set during clone/fetch.
 ///
 /// Tries `origin` first (standard git convention), then falls back to any
 /// `refs/remotes/*/HEAD` reference to support custom remote names
 /// (e.g. `git wt clone -- --origin upstream <url>`).
-pub fn cached_default_branch(repo: &Repository) -> Result<String> {
+pub fn cached_default_branch_ref(repo: &Repository) -> Result<(String, String)> {
     // Try origin first — deterministic, matches git convention
     if let Ok(head_ref) = repo.find_reference("refs/remotes/origin/HEAD") {
         if let Ok(Some(target)) = head_ref.symbolic_target() {
             let branch = target
                 .strip_prefix("refs/remotes/origin/")
-                .unwrap_or(&target)
+                .unwrap_or(target)
                 .to_string();
-            return Ok(branch);
+            return Ok((branch, target.to_string()));
         }
     }
 
@@ -61,9 +65,9 @@ pub fn cached_default_branch(repo: &Repository) -> Result<String> {
             let remote_prefix = head_name.strip_suffix("HEAD").unwrap_or(head_name);
             let branch = target
                 .strip_prefix(remote_prefix)
-                .unwrap_or(&target)
+                .unwrap_or(target)
                 .to_string();
-            return Ok(branch);
+            return Ok((branch, target.to_string()));
         }
     }
 
@@ -95,4 +99,38 @@ pub fn is_working_tree_dirty(repo: &Repository) -> bool {
 /// under .git/worktrees/ that git can't enumerate, so replace / with -.
 pub fn worktree_name(branch: &str) -> String {
     branch.replace('/', "-")
+}
+
+/// Find the linked worktree whose checked-out branch (or expected path, if
+/// missing/prunable) matches `branch`.
+pub fn find_worktree_for_branch(repo: &Repository, branch: &str) -> Result<Option<git2::Worktree>> {
+    let base = base_dir(repo);
+    let expected_path = base.join(branch);
+    let worktree_names = repo.worktrees().context("failed to list worktrees")?;
+
+    for wt_name in worktree_names.iter() {
+        let wt_name = wt_name
+            .context("invalid worktree name")?
+            .context("worktree has no name")?;
+        let wt = match repo.find_worktree(wt_name) {
+            Ok(wt) => wt,
+            Err(_) => continue,
+        };
+
+        if let Ok(wt_repo) = Repository::open_from_worktree(&wt) {
+            if let Ok(head) = wt_repo.head() {
+                if head.is_branch() && head.shorthand().ok() == Some(branch) {
+                    return Ok(Some(wt));
+                }
+            }
+        } else {
+            let wt_path = wt.path().components().collect::<std::path::PathBuf>();
+            let exp_path = expected_path.components().collect::<std::path::PathBuf>();
+            if wt_path == exp_path {
+                return Ok(Some(wt));
+            }
+        }
+    }
+
+    Ok(None)
 }

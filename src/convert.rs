@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use git2::Repository;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::repo;
 
@@ -27,6 +27,11 @@ pub fn run() -> Result<()> {
         bail!("bare repositories cannot be converted");
     }
 
+    // Guard: no submodules (moving workdir would break relative submodule gitdirs)
+    if !repo.submodules().map(|s| s.is_empty()).unwrap_or(true) {
+        bail!("repositories with submodules cannot be converted automatically");
+    }
+
     // Guard: core.worktree not already set (already converted)
     // Canonicalize both paths — on macOS /tmp is a symlink to /private/tmp
     let workdir_matches = repo
@@ -47,10 +52,13 @@ pub fn run() -> Result<()> {
         bail!("working tree is dirty — commit or stash changes first");
     }
 
-    // Guard: HEAD exists (at least one commit)
+    // Guard: HEAD exists (at least one commit) and is on a branch (not detached)
     let head = repo
         .head()
         .context("no commits yet — create an initial commit first")?;
+    if repo.head_detached().unwrap_or(false) || !head.is_branch() {
+        bail!("HEAD is detached — checkout a branch before converting");
+    }
     let branch = head
         .shorthand()
         .context("HEAD does not point to a branch")?
@@ -62,35 +70,110 @@ pub fn run() -> Result<()> {
     }
 
     // Get all working tree entries (files and dirs to move)
-    let entries: Vec<PathBuf> = std::fs::read_dir(&cwd)
-        .context("failed to read directory")?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            name != ".git" && name != branch
-        })
-        .collect();
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&cwd).context("failed to read directory")? {
+        let entry = entry.context("failed to read directory entry")?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name != ".git" {
+            entries.push(path);
+        }
+    }
 
     eprintln!("Converting to branch-as-a-folder layout...");
     eprintln!("  branch: {}", branch);
     eprintln!("  moving {} entries into {}/", entries.len(), branch);
 
-    // Create the branch directory and move files
-    std::fs::create_dir(&branch_dir)
-        .with_context(|| format!("failed to create directory '{}'", branch_dir.display()))?;
+    // Move entries into a temporary staging directory first so nested branch
+    // names (e.g. feat/login when a tracked feat/ directory exists) never collide.
+    let staging_dir = unique_staging_dir(&cwd);
+    std::fs::create_dir(&staging_dir).with_context(|| {
+        format!(
+            "failed to create staging directory '{}'",
+            staging_dir.display()
+        )
+    })?;
 
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(entries.len());
     for entry in &entries {
-        let name = entry.file_name().unwrap();
-        let dest = branch_dir.join(name);
-        std::fs::rename(entry, &dest)
-            .with_context(|| format!("failed to move '{}'", entry.display()))?;
+        let name = entry.file_name().context("entry has no file name")?;
+        let dest = staging_dir.join(name);
+        if let Err(e) = std::fs::rename(entry, &dest) {
+            rollback_moves(&moved);
+            let _ = std::fs::remove_dir(&staging_dir);
+            return Err(e).with_context(|| format!("failed to move '{}'", entry.display()));
+        }
+        moved.push((entry.clone(), dest));
+    }
+
+    if let Some(parent) = branch_dir.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            rollback_moves(&moved);
+            let _ = std::fs::remove_dir(&staging_dir);
+            cleanup_empty_parents(parent, &cwd);
+            return Err(e)
+                .with_context(|| format!("failed to create directory '{}'", parent.display()));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&staging_dir, &branch_dir) {
+        rollback_moves(&moved);
+        let _ = std::fs::remove_dir(&staging_dir);
+        if let Some(parent) = branch_dir.parent() {
+            cleanup_empty_parents(parent, &cwd);
+        }
+        return Err(e)
+            .with_context(|| format!("failed to create directory '{}'", branch_dir.display()));
     }
 
     // Set workdir and create gitlink
-    repo.set_workdir(&branch_dir, true)
-        .context("failed to set workdir")?;
+    if let Err(e) = repo.set_workdir(&branch_dir, true) {
+        let from_branch_dir: Vec<(PathBuf, PathBuf)> = moved
+            .iter()
+            .filter_map(|(orig, _)| {
+                orig.file_name()
+                    .map(|name| (orig.clone(), branch_dir.join(name)))
+            })
+            .collect();
+        rollback_moves(&from_branch_dir);
+        cleanup_empty_parents(&branch_dir, &cwd);
+        return Err(e).context("failed to set workdir");
+    }
 
     eprintln!("Converted: {}/", cwd.display());
     Ok(())
+}
+
+fn unique_staging_dir(cwd: &Path) -> PathBuf {
+    let pid = std::process::id();
+    for attempt in 0u32.. {
+        let name = if attempt == 0 {
+            format!(".git-wt-convert-tmp-{pid}")
+        } else {
+            format!(".git-wt-convert-tmp-{pid}-{attempt}")
+        };
+        let candidate = cwd.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn rollback_moves(moved: &[(PathBuf, PathBuf)]) {
+    for (orig, current) in moved.iter().rev() {
+        let _ = std::fs::rename(current, orig);
+    }
+}
+
+fn cleanup_empty_parents(mut dir: &Path, stop_at: &Path) {
+    while dir != stop_at && dir.starts_with(stop_at) {
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        match dir.parent() {
+            Some(p) => dir = p,
+            None => break,
+        }
+    }
 }
