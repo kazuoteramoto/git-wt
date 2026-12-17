@@ -469,4 +469,116 @@ mod tests {
         assert!(!check("").status.success()); // no passphrase: refused
         assert!(check("testpass").status.success()); // right passphrase: works
     }
+
+    /// When multiple default keys exist, rejection of the first falls back to
+    /// the next default key before erroring out.
+    #[test]
+    fn falls_back_across_multiple_default_keys() {
+        let dir = TempDir::new().unwrap();
+        let ed = gen_key(&dir, "");
+        let rsa = dir.path().join(".ssh").join("id_rsa");
+        let out = Command::new("ssh-keygen")
+            .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f"])
+            .arg(&rsa)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let mut state = KeyState::default();
+        let mut prompts = 0;
+        let mut prompt = |_p: &Path| {
+            prompts += 1;
+            Ok(String::new())
+        };
+        let home = dir.path().to_str().unwrap();
+
+        default_key_cred("git", home, &mut state, &mut prompt).unwrap();
+        assert_eq!(state.last_key.as_deref(), Some(ed.as_path()));
+
+        default_key_cred("git", home, &mut state, &mut prompt).unwrap();
+        assert_eq!(state.last_key.as_deref(), Some(rsa.as_path()));
+
+        let err = expect_err(default_key_cred("git", home, &mut state, &mut prompt));
+        assert!(err.message().contains("server rejected key"));
+        assert!(err.message().contains("id_rsa"));
+        assert_eq!(prompts, 0);
+    }
+
+    /// `decide_credential` handles USERNAME, rejects repeated HTTPS attempts,
+    /// and never loops on unsupported credential types.
+    #[test]
+    fn decide_credential_handles_username_https_and_unsupported() {
+        let mut state = AuthState::default();
+        let mut prompt = |_p: &Path| Ok(String::new());
+
+        // USERNAME succeeds once then errors on re-entry
+        decide_credential(
+            "ssh://example.com/repo.git",
+            Some("git"),
+            CredentialType::USERNAME,
+            None,
+            &mut state,
+            &mut prompt,
+        )
+        .unwrap();
+        let err = expect_err(decide_credential(
+            "ssh://example.com/repo.git",
+            Some("git"),
+            CredentialType::USERNAME,
+            None,
+            &mut state,
+            &mut prompt,
+        ));
+        assert!(err.message().contains("username"));
+
+        // Unsupported credential type errors immediately without trying agent
+        let mut state2 = AuthState::default();
+        let err = expect_err(decide_credential(
+            "https://example.com/repo.git",
+            None,
+            CredentialType::SSH_CUSTOM,
+            None,
+            &mut state2,
+            &mut prompt,
+        ));
+        assert!(!state2.tried_agent);
+        assert!(err.message().contains("no supported credential types"));
+
+        // USER_PASS_PLAINTEXT does not try SSH agent and terminates on re-entry
+        let mut state3 = AuthState {
+            tried_helper: true,
+            ..AuthState::default()
+        };
+        let err = expect_err(decide_credential(
+            "https://example.com/repo.git",
+            None,
+            CredentialType::USER_PASS_PLAINTEXT,
+            None,
+            &mut state3,
+            &mut prompt,
+        ));
+        assert!(!state3.tried_agent);
+        assert!(err.message().contains("HTTPS authentication failed"));
+    }
+
+    /// Legacy PEM / PKCS#8 encrypted headers are detected, and non-OpenSSH
+    /// keys return `None` from `validate_passphrase` without shelling out.
+    #[test]
+    fn legacy_pem_detection_and_no_shell_validation() {
+        let dir = TempDir::new().unwrap();
+
+        let pem = dir.path().join("legacy.pem");
+        std::fs::write(
+            &pem,
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n",
+        )
+        .unwrap();
+        assert!(key_is_encrypted(&pem));
+        assert_eq!(validate_passphrase(&pem, "secret"), None);
+
+        let pkcs8 = dir.path().join("pkcs8.pem");
+        std::fs::write(&pkcs8, "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n").unwrap();
+        assert!(key_is_encrypted(&pkcs8));
+        assert_eq!(validate_passphrase(&pkcs8, "secret"), None);
+    }
 }

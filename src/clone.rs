@@ -254,7 +254,8 @@ fn clone_remote_callbacks() -> RemoteCallbacks<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::fetch_progress_line;
+    use super::{determine_base_dir, fetch_progress_line};
+    use std::path::PathBuf;
 
     #[test]
     fn empty_repo_is_silent() {
@@ -266,12 +267,14 @@ mod tests {
         let line = fetch_progress_line(50, 100, 5_242_880, 0, 0).unwrap();
         assert!(line.contains("Receiving objects: 50% (50/100)"));
         assert!(line.contains("5.0 MiB"));
+        assert!(line.ends_with("\x1b[K"));
     }
 
     #[test]
     fn resolving_deltas() {
         let line = fetch_progress_line(100, 100, 0, 5, 10).unwrap();
         assert!(line.contains("Resolving deltas: 50% (5/10)"));
+        assert!(line.ends_with("\x1b[K"));
     }
 
     #[test]
@@ -288,5 +291,33 @@ mod tests {
             fetch_progress_line(100, 100, 0, 10, 10).unwrap(),
             ", done.\x1b[K\n"
         );
+    }
+
+    #[test]
+    fn determine_base_dir_handles_urls_and_overrides() {
+        assert_eq!(
+            determine_base_dir("https://github.com/user/repo.git", None).unwrap(),
+            PathBuf::from("repo")
+        );
+        assert_eq!(
+            determine_base_dir("https://github.com/user/repo/", None).unwrap(),
+            PathBuf::from("repo")
+        );
+        assert_eq!(
+            determine_base_dir("git@github.com:user/repo.git", None).unwrap(),
+            PathBuf::from("repo")
+        );
+        assert_eq!(
+            determine_base_dir("git@myserver:repo.git", None).unwrap(),
+            PathBuf::from("repo")
+        );
+        assert_eq!(
+            determine_base_dir("https://github.com/user/repo.git", Some("custom")).unwrap(),
+            PathBuf::from("custom")
+        );
+        assert!(determine_base_dir("", None).is_err());
+        assert!(determine_base_dir("/", None).is_err());
+        assert!(determine_base_dir("git@host:", None).is_err());
+        assert!(determine_base_dir("https://example.com/..", None).is_err());
     }
 }
