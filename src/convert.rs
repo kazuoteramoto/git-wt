@@ -110,7 +110,7 @@ pub fn run() -> Result<()> {
         if let Err(e) = std::fs::create_dir_all(parent) {
             rollback_moves(&moved);
             let _ = std::fs::remove_dir(&staging_dir);
-            cleanup_empty_parents(parent, &cwd);
+            repo::cleanup_empty_parents(parent, &cwd);
             return Err(e)
                 .with_context(|| format!("failed to create directory '{}'", parent.display()));
         }
@@ -120,7 +120,7 @@ pub fn run() -> Result<()> {
         rollback_moves(&moved);
         let _ = std::fs::remove_dir(&staging_dir);
         if let Some(parent) = branch_dir.parent() {
-            cleanup_empty_parents(parent, &cwd);
+            repo::cleanup_empty_parents(parent, &cwd);
         }
         return Err(e)
             .with_context(|| format!("failed to create directory '{}'", branch_dir.display()));
@@ -136,7 +136,7 @@ pub fn run() -> Result<()> {
             })
             .collect();
         rollback_moves(&from_branch_dir);
-        cleanup_empty_parents(&branch_dir, &cwd);
+        repo::cleanup_empty_parents(&branch_dir, &cwd);
         return Err(e).context("failed to set workdir");
     }
 
@@ -163,17 +163,5 @@ fn unique_staging_dir(cwd: &Path) -> PathBuf {
 fn rollback_moves(moved: &[(PathBuf, PathBuf)]) {
     for (orig, current) in moved.iter().rev() {
         let _ = std::fs::rename(current, orig);
-    }
-}
-
-fn cleanup_empty_parents(mut dir: &Path, stop_at: &Path) {
-    while dir != stop_at && dir.starts_with(stop_at) {
-        if std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-        match dir.parent() {
-            Some(p) => dir = p,
-            None => break,
-        }
     }
 }

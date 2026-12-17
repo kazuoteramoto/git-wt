@@ -20,7 +20,12 @@ pub fn run(
         bail!("destination '{}' already exists", base_dir.display());
     }
 
-    clone_with_separate_git_dir(url, &base_dir, branch.map(String::from), depth, remote_name)?;
+    if let Err(e) =
+        clone_with_separate_git_dir(url, &base_dir, branch.map(String::from), depth, remote_name)
+    {
+        let _ = std::fs::remove_dir_all(&base_dir);
+        return Err(e);
+    }
 
     eprintln!("Cloned into {}", base_dir.display());
     Ok(())
@@ -79,7 +84,9 @@ fn clone_with_separate_git_dir(
         .map(|mut it| it.next().is_some())
         .unwrap_or(false);
     if !has_remote_refs {
-        let default = fetched_default_branch.unwrap_or_else(|| "main".to_string());
+        let default = target_branch
+            .or(fetched_default_branch)
+            .unwrap_or_else(|| "main".to_string());
         empty_clone(&repo, base_dir, remote_name, &default)?;
         return Ok(());
     }
@@ -123,7 +130,7 @@ fn clone_with_separate_git_dir(
     repo.checkout_head(Some(&mut checkout_opts))
         .with_context(|| "failed to checkout working tree")?;
 
-    // Create refs/remotes/<remote>/HEAD symref so cached_default_branch()
+    // Create refs/remotes/<remote>/HEAD symref so cached_default_branch_ref()
     // can resolve it locally (for rm merge checks, etc.). Points at the
     // remote's actual default branch — like git clone, independent of -b.
     repo.reference_symbolic(
@@ -173,9 +180,10 @@ fn determine_base_dir(url: &str, dir: Option<&str>) -> Result<PathBuf> {
     if let Some(d) = dir {
         return Ok(PathBuf::from(d));
     }
-    let name = url.trim_end_matches('/').trim_end_matches(".git");
-    let basename = name.rsplit('/').next().unwrap_or(name);
-    if basename.is_empty() {
+    let trimmed = url.trim_end_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let basename = stripped.rsplit(['/', ':']).next().unwrap_or(stripped);
+    if basename.is_empty() || basename == "." || basename == ".." {
         bail!(
             "could not determine directory name from URL '{}' — specify a directory",
             url
@@ -198,7 +206,7 @@ fn fetch_progress_line(
     if received < total {
         let pct = received * 100 / total;
         return Some(format!(
-            "\rReceiving objects: {}% ({}/{total}), {:.1} MiB",
+            "\rReceiving objects: {}% ({}/{total}), {:.1} MiB\x1b[K",
             pct,
             received,
             bytes as f64 / (1024.0 * 1024.0)
@@ -207,11 +215,11 @@ fn fetch_progress_line(
     if tot_deltas > 0 && idx_deltas < tot_deltas {
         let pct = idx_deltas * 100 / tot_deltas;
         return Some(format!(
-            "\rResolving deltas: {}% ({idx_deltas}/{tot_deltas})",
+            "\rResolving deltas: {}% ({idx_deltas}/{tot_deltas})\x1b[K",
             pct
         ));
     }
-    Some(", done.".to_string())
+    Some(", done.\x1b[K\n".to_string())
 }
 
 fn clone_remote_callbacks() -> RemoteCallbacks<'static> {
@@ -228,7 +236,7 @@ fn clone_remote_callbacks() -> RemoteCallbacks<'static> {
                 p.total_deltas(),
             ) {
                 eprint!("{line}");
-                if line == ", done." {
+                if line.ends_with('\n') {
                     finished = true;
                 }
             }
@@ -268,11 +276,17 @@ mod tests {
 
     #[test]
     fn done_no_deltas() {
-        assert_eq!(fetch_progress_line(100, 100, 0, 0, 0).unwrap(), ", done.");
+        assert_eq!(
+            fetch_progress_line(100, 100, 0, 0, 0).unwrap(),
+            ", done.\x1b[K\n"
+        );
     }
 
     #[test]
     fn done_after_deltas() {
-        assert_eq!(fetch_progress_line(100, 100, 0, 10, 10).unwrap(), ", done.");
+        assert_eq!(
+            fetch_progress_line(100, 100, 0, 10, 10).unwrap(),
+            ", done.\x1b[K\n"
+        );
     }
 }

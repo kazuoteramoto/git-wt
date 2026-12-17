@@ -36,7 +36,7 @@ pub fn base_dir(repo: &Repository) -> &Path {
 ///
 /// Tries `origin` first (standard git convention), then falls back to any
 /// `refs/remotes/*/HEAD` reference to support custom remote names
-/// (e.g. `git wt clone -- --origin upstream <url>`).
+/// (e.g. `git wt clone -o upstream <url>`).
 pub fn cached_default_branch_ref(repo: &Repository) -> Result<(String, String)> {
     // Try origin first — deterministic, matches git convention
     if let Ok(head_ref) = repo.find_reference("refs/remotes/origin/HEAD") {
@@ -99,6 +99,34 @@ pub fn is_working_tree_dirty(repo: &Repository) -> bool {
 /// under .git/worktrees/ that git can't enumerate, so replace / with -.
 pub fn worktree_name(branch: &str) -> String {
     branch.replace('/', "-")
+}
+
+/// Derive a non-colliding worktree metadata name under `.git/worktrees/`.
+pub fn unique_worktree_name(repo: &Repository, branch: &str) -> String {
+    let base = worktree_name(branch);
+    if repo.find_worktree(&base).is_err() {
+        return base;
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}-{n}");
+        if repo.find_worktree(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Remove empty directories walking up from `dir` until `stop_at` (exclusive).
+pub fn cleanup_empty_parents(mut dir: &Path, stop_at: &Path) {
+    while dir != stop_at && dir.starts_with(stop_at) {
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        match dir.parent() {
+            Some(p) => dir = p,
+            None => break,
+        }
+    }
 }
 
 /// Find the linked worktree whose checked-out branch (or expected path, if

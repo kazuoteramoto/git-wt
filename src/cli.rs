@@ -25,7 +25,7 @@ pub enum Commands {
         #[arg(short = 'b', long = "branch")]
         branch: Option<String>,
         /// Create a shallow clone with this many commits of history
-        #[arg(long = "depth")]
+        #[arg(long = "depth", value_parser = clap::value_parser!(i32).range(1..))]
         depth: Option<i32>,
         /// Name of the remote (defaults to origin)
         #[arg(short = 'o', long = "origin")]

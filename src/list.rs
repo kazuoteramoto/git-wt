@@ -16,29 +16,38 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
     // Detect which worktree we're standing inside by canonical workdir path
     let current_workdir = detect_current_workdir();
 
-    // Collect (name, path, workdir, opened_repo) for all checkouts
+    // Collect metadata for all checkouts
     struct Entry {
         name: String,
         path: String,
         workdir: Option<PathBuf>,
-        repo: Repository,
+        short_sha: String,
+        message: String,
+        dirty: Option<bool>,
     }
     let mut entries: Vec<Entry> = Vec::new();
 
-    // Primary checkout
+    // Primary checkout (reuse already-opened repo)
     if !repo.is_bare() {
         if let Some(workdir) = repo.workdir() {
+            let name = checkout_name(&repo, "(unknown)");
+            let path = rel_path(base, workdir, &name);
             let canon_workdir = std::fs::canonicalize(workdir).ok();
-            if let Ok(wt_repo) = Repository::open(workdir) {
-                let name = checkout_name(&wt_repo, "(unknown)");
-                let path = rel_path(base, workdir, &name);
-                entries.push(Entry {
-                    name,
-                    path,
-                    workdir: canon_workdir,
-                    repo: wt_repo,
-                });
-            }
+            let (oid, message) = head_info(&repo);
+            let short_sha = short_sha_str(&repo, oid);
+            let dirty = if verbose {
+                Some(repo::is_working_tree_dirty(&repo))
+            } else {
+                None
+            };
+            entries.push(Entry {
+                name,
+                path,
+                workdir: canon_workdir,
+                short_sha,
+                message,
+                dirty,
+            });
         }
     }
 
@@ -48,16 +57,41 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
         let wt_name_opt = wt_name.context("invalid worktree name")?;
         let wt_name = wt_name_opt.context("worktree has no name")?;
         if let Ok(wt) = repo.find_worktree(wt_name) {
+            let path = rel_path(base, wt.path(), wt_name);
             if let Ok(wt_repo) = Repository::open_from_worktree(&wt) {
                 // Use branch name from HEAD (may differ from worktree name, e.g. feat/test → feat-test)
                 let name = checkout_name(&wt_repo, wt_name);
-                let path = rel_path(base, wt.path(), wt_name);
                 let canon_workdir = std::fs::canonicalize(wt.path()).ok();
+                let (oid, message) = head_info(&wt_repo);
+                let short_sha = short_sha_str(&wt_repo, oid);
+                let dirty = if verbose {
+                    Some(repo::is_working_tree_dirty(&wt_repo))
+                } else {
+                    None
+                };
                 entries.push(Entry {
                     name,
                     path,
                     workdir: canon_workdir,
-                    repo: wt_repo,
+                    short_sha,
+                    message,
+                    dirty,
+                });
+            } else {
+                let name = wt
+                    .path()
+                    .strip_prefix(base)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| wt_name.to_string());
+                entries.push(Entry {
+                    name,
+                    path,
+                    workdir: None,
+                    short_sha: "-".to_string(),
+                    message: "(prunable)".to_string(),
+                    dirty: None,
                 });
             }
         }
@@ -72,14 +106,33 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    // Compute max branch name width for column alignment
-    let max_name_width = entries.iter().map(|e| e.name.len()).max().unwrap_or(0);
+    // Compute column widths for alignment (using char counts; padding applied before ANSI colors)
+    let max_name_width = entries
+        .iter()
+        .map(|e| e.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let max_sha_width = entries
+        .iter()
+        .map(|e| e.short_sha.chars().count())
+        .max()
+        .unwrap_or(0);
+    let max_msg_width = entries
+        .iter()
+        .map(|e| e.message.chars().count())
+        .max()
+        .unwrap_or(0);
+    let max_path_width = entries
+        .iter()
+        .map(|e| e.path.chars().count())
+        .max()
+        .unwrap_or(0);
 
     for entry in &entries {
         let is_current = current_workdir.is_some() && current_workdir == entry.workdir;
         let marker = color(if is_current { "*" } else { " " }, Color::Green, use_color);
         let branch = color(
-            &format!("{:<width$}", entry.name, width = max_name_width),
+            &pad_right(&entry.name, max_name_width),
             if is_current {
                 Color::Green
             } else {
@@ -87,27 +140,40 @@ pub fn run(verbose: bool, color_flag: ColorChoice) -> Result<()> {
             },
             use_color,
         );
-
-        let (oid, message) = head_info(&entry.repo);
-        let short_sha = color(&short_sha_str(&entry.repo, oid), Color::Yellow, use_color);
-
-        // Format: "marker branch sha message" (space-separated, aligned)
-        let mut line = format!("{} {} {} {}", marker, branch, short_sha, message);
+        let short_sha = color(
+            &pad_right(&entry.short_sha, max_sha_width),
+            Color::Yellow,
+            use_color,
+        );
 
         if verbose {
-            let (dirty, status) = dirty_status(&entry.repo);
-            let status_colored = color(
-                status,
-                if dirty { Color::Red } else { Color::Green },
-                use_color,
+            let msg_padded = pad_right(&entry.message, max_msg_width);
+            let path_padded = pad_right(&entry.path, max_path_width);
+            let (status_color, status_label) = match entry.dirty {
+                Some(true) => (Color::Red, "dirty"),
+                Some(false) => (Color::Green, "clean"),
+                None => (Color::Red, "missing"),
+            };
+            let status_colored = color(status_label, status_color, use_color);
+            println!(
+                "{} {} {} {} {} {}",
+                marker, branch, short_sha, msg_padded, path_padded, status_colored
             );
-            line.push_str(&format!(" {} {}", entry.path, status_colored));
+        } else {
+            println!("{} {} {} {}", marker, branch, short_sha, entry.message);
         }
-
-        println!("{}", line);
     }
 
     Ok(())
+}
+
+fn pad_right(s: &str, width: usize) -> String {
+    let len = s.chars().count();
+    if len >= width {
+        s.to_string()
+    } else {
+        format!("{}{}", s, " ".repeat(width - len))
+    }
 }
 
 // ─── helpers ────────────────────────────────────────────────────────
@@ -213,13 +279,4 @@ fn short_sha_str(repo: &Repository, oid: Option<git2::Oid>) -> String {
             let full = oid.to_string();
             full.get(..7).unwrap_or(&full).to_string()
         })
-}
-
-/// Check if a worktree has uncommitted changes. Returns (is_dirty, status_label).
-fn dirty_status(repo: &Repository) -> (bool, &'static str) {
-    if repo::is_working_tree_dirty(repo) {
-        (true, "dirty")
-    } else {
-        (false, "clean")
-    }
 }

@@ -25,6 +25,18 @@ pub fn run(branch: &str, force: bool) -> Result<()> {
     let wt = repo::find_worktree_for_branch(&repo, branch)?
         .with_context(|| format!("no worktree for branch '{}'", branch))?;
 
+    // Guard: refuse to remove a worktree while standing inside it
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        let wt_canon = std::fs::canonicalize(wt.path()).unwrap_or_else(|_| wt.path().to_path_buf());
+        if cwd_canon.starts_with(&wt_canon) {
+            bail!(
+                "cannot remove '{}' while standing inside its worktree — cd out first",
+                branch
+            );
+        }
+    }
+
     // 3. Refuse unclean worktrees unless forced, like `git worktree remove`
     if !force {
         let wt_repo = git2::Repository::open_from_worktree(&wt)?;
@@ -59,25 +71,29 @@ pub fn run(branch: &str, force: bool) -> Result<()> {
                 .graph_ahead_behind(branch_oid, default_oid)
                 .unwrap_or((0, 0));
 
-            eprintln!(
-                "error: branch '{}' is not fully merged into '{}' ({} unmerged commit(s))",
-                branch, default_branch, ahead
-            );
-            eprintln!("If you are sure, use: git wt rm -f {}", branch);
             bail!(
-                "branch '{}' is not fully merged into '{}'",
+                "branch '{}' is not fully merged into '{}' ({} unmerged commit(s))\n\
+                 If you are sure, use: git wt rm -f {}",
                 branch,
-                default_branch
+                default_branch,
+                ahead,
+                branch
             );
         }
     }
 
     // 6. Prune worktree (removes metadata + working tree directory)
+    let wt_path = wt.path().to_path_buf();
+    let base_dir = repo::base_dir(&repo).to_path_buf();
     let mut prune_opts = git2::WorktreePruneOptions::new();
     prune_opts.valid(true);
     prune_opts.working_tree(true);
     wt.prune(Some(&mut prune_opts))
         .with_context(|| format!("failed to remove worktree '{}'", branch))?;
+
+    if let Some(parent) = wt_path.parent() {
+        repo::cleanup_empty_parents(parent, &base_dir);
+    }
 
     // 7. Delete the local branch
     let mut branch_obj = repo

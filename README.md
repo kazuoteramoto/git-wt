@@ -121,14 +121,14 @@ For SSH URLs, authentication tries the ssh-agent first, then the default key fil
 
 ### `git wt add <branch> [-p|--print-path]`
 
-Create a new worktree for a branch. Creates the branch if it doesn't exist yet.
+Create a new worktree for a branch. If the branch does not exist locally, tracks a matching remote-tracking branch if present, or creates a new branch from the current worktree's `HEAD`.
 
 ```bash
 git wt add my-feature
 git wt add my-feature -p          # prints the absolute path
 ```
 
-Run from inside any existing worktree.
+Run from inside any existing worktree (or the project root).
 
 ### `git wt rm <branch> [-f|--force]`
 
@@ -139,7 +139,7 @@ git wt rm my-feature              # blocks if branch has unmerged commits
 git wt rm -f my-feature           # force deletion even if unmerged
 ```
 
-Refuses to remove the primary checkout. Refuses unclean worktrees (modified or untracked files) unless `-f` is used, like `git worktree remove`. Checks merge status against the remote's default branch (falls back to local `main` or `master` if no remote HEAD is cached). Locked worktrees must be unlocked with `git worktree unlock` first.
+Refuses to remove the primary checkout or a worktree you are currently standing inside. Refuses unclean worktrees (modified or untracked files) unless `-f` is used, like `git worktree remove`. Checks merge status against the remote's default branch (falls back to local `main` or `master` if no remote HEAD is cached). Locked worktrees must be unlocked with `git worktree unlock` first.
 
 ### `git wt list [-v|--verbose] [--color=auto|always|never]`
 
